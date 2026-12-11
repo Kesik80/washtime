@@ -304,6 +304,7 @@ body{
   border:1px solid var(--border);background:var(--surface);
   font-size:12px;font-weight:500;color:var(--text2);cursor:pointer;transition:all .15s;
 }
+.machine-card.running .pchip-sm:not(.pchip-more){opacity:.45}
 .pchip-sm.active{
   background:rgba(52,201,138,.15);
   border-color:var(--accent-dish);color:var(--accent-dish);
@@ -761,9 +762,16 @@ try {
   window.fbSet = (path, data) => set(ref(db, path), data);
   window.fbListen = (path, cb) => onValue(ref(db, path), snap => cb(snap.val()));
   window.fbServerTs = serverTimestamp;
+  // Состояние соединения: после (пере)подключения данные машин надо считать
+  // непроверенными, пока не придёт свежий снимок (см. canFinishLocally).
+  onValue(ref(db, '.info/connected'), snap => {
+    window.fbOnline = !!snap.val();
+    if(window.fbOnline) window.fbConnAt = Date.now();
+  });
   window.fbReady = true;
   window.dispatchEvent(new Event('fbReady'));
 } catch(e) {
+  window.fbFailed = true;
   console.warn('Firebase init failed:', e);
 }
 </script>
@@ -1322,6 +1330,7 @@ function getFamilyId(){
   return fid;
 }
 const FAMILY_ID = getFamilyId();
+const _fbSnapAt = {};   // когда пришёл последний снимок машины из Firebase
 
 // Отправить состояние машинки в Firebase
 function fbPushMachine(key){
@@ -1335,6 +1344,7 @@ function fbPushMachine(key){
     startH: m.startH||0,
     startM: m.startM||0,
     startTs: m.startTs||null,
+    cycleId: m.cycleId||null,
     h: m.h||0,
     m: m.m||0,
     progId: m.progId||null,
@@ -1356,14 +1366,29 @@ function fbPushMachine(key){
 function fbWatchMachine(key){
   if(!window.fbReady) return;
   window.fbListen(`families/${FAMILY_ID}/machines/${key}`, data=>{
+    _fbSnapAt[key] = Date.now();
     if(!data) return;
     const m = getM(key);
     const wasRunning = m.isRunning;
+    const oldEnd = wasRunning ? getEndDate(key).getTime() : 0;
     // Определяем "чужой" по deviceId — надёжно даже если имена профилей одинаковые
     const fromOther = data.byDevice && data.byDevice !== getDeviceId();
 
     // Игнорировать своё же эхо от Firebase
     if(!fromOther) return;
+
+    /* Запись от ПРОШЛОГО цикла. Телефон, который долго не открывал приложение,
+       помнит старую стирку «запущенной»: при открытии он сам досчитывал её
+       до конца и отправлял «готово» — и это останавливало новую, идущую стирку
+       на всех устройствах. Цикл у такой записи старше нашего (или неизвестен) —
+       не применяем и возвращаем в базу актуальное состояние. */
+    /* cycleId — момент нажатия «Запустить»; при правке времени он не меняется,
+       поэтому правка идущего цикла на другом телефоне сюда не попадает. */
+    if(m.isRunning && m.cycleId && (!data.cycleId || data.cycleId < m.cycleId)){
+      console.warn('[sync] устаревшие данные цикла', key, data.cycleId, '<', m.cycleId, '— игнорирую');
+      fbPushMachine(key);
+      return;
+    }
 
     // Применяем данные от другого пользователя
     m.isRunning = data.isRunning;
@@ -1377,6 +1402,7 @@ function fbWatchMachine(key){
     m.startM = data.startM;
     // старые версии startTs не присылают — тогда берём ближайшую дату
     m.startTs = data.startTs || (data.isRunning ? pastDate(data.startH, data.startM).getTime() : null);
+    m.cycleId = data.cycleId || null;
     m.startManual = false;
     m.h = data.h;
     m.m = data.m;
@@ -1397,6 +1423,10 @@ function fbWatchMachine(key){
         const names = {wash:t('washName'),dry:t('dryName'),dish:t('dishName')};
         showToast(t('msgStarted', (data.byEmoji||'')+ ' '+(data.byName||''), names[key]));
       }
+    } else if(m.isRunning && wasRunning && getEndDate(key).getTime() !== oldEnd){
+      // на другом устройстве поправили старт или длительность идущего цикла —
+      // переносим уведомления; Telegram переставляет тот, кто запускал
+      scheduleServer(key, m.launchedByDevice !== getDeviceId());
     } else if(!m.isRunning && wasRunning){
       cancelScheduled(key);          // остановили на другом устройстве — свои push отменяем
       if(fromOther){
@@ -1572,7 +1602,7 @@ function getM(key){
 ═══════════════════════════ */
 /* Метка сборки. Установленная PWA любит держать старую страницу в кэше,
    и по внешнему виду не понять, какая версия запущена. */
-const APP_BUILD='v4.5 · 14.11 17:10';
+const APP_BUILD='v4.6 · 11.12 12:35';
 (function(){
   const el=document.getElementById('appBuild');
   if(el) el.textContent=APP_BUILD;
@@ -2195,6 +2225,26 @@ function updateClock(){
   const txt=String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');
   if(el.textContent!==txt) el.textContent=txt;   // лишний раз DOM не трогаем
 }
+/* Можно ли объявить финиш по локальным данным.
+   Локальное состояние может быть устаревшим (приложение долго не открывали,
+   а в семье тем временем запустили новый цикл). Пока Firebase не подтвердил
+   свежие данные, финиш не объявляем — иначе «готово» от старого цикла
+   останавливает текущую стирку у всех. */
+const _pageAt = Date.now();
+let _resumeAt = Date.now();
+function canFinishLocally(key){
+  if(window.fbFailed) return true;                 // без Firebase решаем сами
+  const since = Math.max(window.fbConnAt||0, _resumeAt);
+  if(window.fbReady && window.fbOnline){
+    // свежий снимок пришёл — или за 8 с ничего не пришло, значит, данные не менялись
+    return (_fbSnapAt[key]||0) >= since || Date.now()-since > 8000;
+  }
+  // Firebase ещё загружается или нет сети: первые 10 с ждём,
+  // дальше доверяем только циклу, запущенному с этого устройства
+  if(Date.now()-_pageAt < 10000) return false;
+  const m=getM(key);
+  return !m.launchedByDevice || m.launchedByDevice===getDeviceId();
+}
 let _lastSyncMin=-1;
 function updateAll(){
   updateClock();
@@ -2206,6 +2256,7 @@ document.addEventListener('visibilitychange',()=>{
   if(document.visibilityState==='hidden'){ _hiddenAt=Date.now(); return; }
   if(_hiddenAt && Date.now()-_hiddenAt > MANUAL_TTL) dropIdleManual();
   _hiddenAt=0;
+  _resumeAt=Date.now();          // после сна данные из Firebase надо перепроверить
   syncAllIdleStarts(); updateAll();
 });
 function updateCard(key){
@@ -2237,7 +2288,7 @@ function updateCard(key){
   const totalMs=(m.h*60+m.m)*60000;
   if(leftMs<=0){
     setText(lvEl,'00:00'); setText(rtEl,'00:00'); setRing(key,1);
-    if(!m.hasFinished){
+    if(!m.hasFinished && canFinishLocally(key)){
       fireFinal(key, m.signalEnabled);
     }
     return;
@@ -2287,6 +2338,7 @@ function handleSS(key){
     const pid=S.activeProfile;
     const profile=S.profiles.find(p=>p.id===pid)||{};
     m.isRunning=true; m.hasFinished=false;
+    m.cycleId=Date.now();             // номер цикла: отличает новую стирку от записи о старой
     m.launchedByDevice=getDeviceId();
     m.launchedByProfile=pid;
     m.launchedBy=(profile.emoji||'👤')+' '+(profile.name||'?');
@@ -3130,6 +3182,9 @@ function updateProgFades(row){
 
 function applyProg(key,p){
   const m=getM(key);
+  // Случайное касание чипа во время стирки меняло длительность: короткая
+  // программа сразу «заканчивала» уже идущий цикл.
+  if(m.isRunning){ showToast(t('progLocked')); return; }
   m.progId=p.id;
   if(p.h!==null&&p.m!==null){ m.h=p.h; m.m=p.m; }   // без длительности оставляем прежнюю
   saveS();
@@ -3638,8 +3693,18 @@ function openTimeDrum(key, mode, opts) {
       return;
     }
     const mk2 = getM(key);
-    if(isDur){
-      if(h===0 && m===0){ showToast(t('durZero')); return; }   // нулевая стирка бессмысленна
+    if(isDur && h===0 && m===0){ showToast(t('durZero')); return; }   // нулевая стирка бессмысленна
+    if(mk2.isRunning){
+      /* Правка идущего цикла. Раньше менялись только часы:минуты, а таймер
+         считал от startTs, и правка не уходила ни в Firebase, ни в push. */
+      const st = isDur ? (mk2.startTs || getStartDate(mk2).getTime()) : pastDate(h, m).getTime();
+      const dur = isDur ? (h*60+m) : (mk2.h*60+mk2.m);
+      if(st + dur*60000 <= Date.now()){ showToast(t('endPassed')); return; }
+      if(isDur){ mk2.h = h; mk2.m = m; }
+      else { mk2.startH = h; mk2.startM = m; mk2.startTs = st; }
+      saveS(); fbPushMachine(key);
+      scheduleServer(key, !!mk2.launchedByDevice && mk2.launchedByDevice !== getDeviceId());
+    } else if(isDur){
       mk2.h = h; mk2.m = m;
     } else {
       mk2.startH = h; mk2.startM = m;
