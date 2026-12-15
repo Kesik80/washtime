@@ -986,6 +986,7 @@ function setLang(lang) {
           <button onclick="setNotifMode('both')"   id="nm-both"   class="mel-btn" data-i18n="notifBoth">📱+✈️ Оба</button>
         </div>
         <div id="pushStatus" style="width:100%;font-size:12px;color:var(--text3);margin-top:4px"></div>
+        <button id="pushTestBtn" class="mel-btn" onclick="testPush()" style="display:none;margin-top:6px" data-i18n="pushTestBtn">🔔 Проверить: push через 30 секунд</button>
       </div>
     </div>
     <div class="section-title" style="margin-top:28px" data-i18n="signalTitle">🔔 Сигнал</div>
@@ -1602,7 +1603,7 @@ function getM(key){
 ═══════════════════════════ */
 /* Метка сборки. Установленная PWA любит держать старую страницу в кэше,
    и по внешнему виду не понять, какая версия запущена. */
-const APP_BUILD='v4.6 · 11.12 12:35';
+const APP_BUILD='v4.7 · 15.12 10:55';
 (function(){
   const el=document.getElementById('appBuild');
   if(el) el.textContent=APP_BUILD;
@@ -3734,7 +3735,12 @@ async function regSW(){
   if(!('serviceWorker'in navigator))return;
   try{
     swReg=await navigator.serviceWorker.register('/sw.js',{scope:'/'});
-    if(swReg.installing)await new Promise(r=>swReg.installing.addEventListener('statechange',function(){if(this.state==='activated')r()}));
+    // ждём активации нового SW, но не дольше 10 с: если установка сорвётся
+    // (состояние redundant), промис раньше висел вечно и push не подключался
+    if(swReg.installing)await Promise.race([
+      new Promise(r=>swReg.installing.addEventListener('statechange',function(){if(this.state==='activated'||this.state==='redundant')r()})),
+      new Promise(r=>setTimeout(r,10000))
+    ]);
   }catch(e){console.warn('SW:',e);}
 }
 /* Платформа. На iPhone Web Push работает только в приложении, добавленном
@@ -3823,6 +3829,8 @@ function updateNotifUI(){
     if(btn) btn.classList.toggle('active', m === mode);
   });
   const st = document.getElementById('pushStatus');
+  const tb = document.getElementById('pushTestBtn');
+  if(tb) tb.style.display = (mode !== 'tg' && pushPossible() && Notification.permission === 'granted') ? '' : 'none';
   if(!st) return;
   if(mode === 'tg'){
     st.textContent = ''; return;
@@ -3875,9 +3883,64 @@ async function loadVapid(){
 }
 
 // При запуске: ничего не спрашиваем, только обновляем подписку, если разрешение уже есть
-async function initPush(){
-  if(!pushPossible() || Notification.permission !== 'granted') return;
-  if(await loadVapid()) await subscribePush();
+let _pushInit = null;
+function initPush(){
+  if(!pushPossible() || Notification.permission !== 'granted') return Promise.resolve();
+  if(!_pushInit) _pushInit = (async()=>{
+    if(!swReg) await regSW();
+    if(await loadVapid()) await subscribePush();
+  })().finally(()=>{ if(!pushSubscription) _pushInit = null; });  // не вышло — в следующий раз попробуем снова
+  return _pushInit;
+}
+/* Подписка готова к моменту планирования. Раньше, если нажать «Запустить»
+   в первые секунды после открытия (SW, ключ и подписка грузятся асинхронно),
+   pushSubscription был ещё null и push об окончании просто не планировался —
+   молча. Уведомление тогда появлялось только при открытии приложения. */
+async function ensurePush(){
+  if(pushSubscription) return true;
+  if(!pushPossible() || Notification.permission !== 'granted') return false;
+  await initPush();
+  return !!pushSubscription;
+}
+/* QStash отзывает сообщение по messageId. Если цикл остановили, пока запрос
+   на планирование ещё шёл, id приходил уже после отмены и push всё равно
+   срабатывал. Поколение меняется при каждой отмене — опоздавший id сразу отзываем. */
+const _schedGen = {};
+function schedulePushAt(key, when, msg, maxMs){
+  const gen = _schedGen[key]||0;
+  return ensurePush().then(ok=>{
+    if((_schedGen[key]||0) !== gen) return;               // пока ждали подписку — цикл отменили
+    if(!ok){
+      console.warn('[push] нет подписки — уведомление не запланировано');
+      if(Notification.permission === 'granted') showToast(t('pushNotScheduled'));
+      return;
+    }
+    const delayMs = when.getTime() - Date.now();
+    if(!(delayMs > 0 && delayMs < maxMs)) return;
+    return fetch('/api/push-schedule',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({endTime:when.toISOString(),title:'WashTime',body:msg,...devIds()})})
+      .then(r=>r.json().then(d=>({ok:r.ok,status:r.status,d})))
+      .then(({ok,status,d})=>{
+        if(!ok || !d || !d.messageId){
+          console.warn('[push] сервер не запланировал:', status, d && d.error);
+          showToast(t('pushNotScheduled'));
+          return;
+        }
+        console.log('[push] запланирован на', when.toLocaleTimeString(), d.messageId);
+        if((_schedGen[key]||0) !== gen){ cancelIds([d.messageId]); return; }
+        rememberMsg(key, d.messageId);
+      });
+  }).catch(e=>console.warn('[push] schedule:', e));
+}
+// Тест из настроек: push через 30 с — можно заблокировать экран и проверить
+function testPush(){
+  ensurePush().then(ok=>{
+    if(!ok){ showToast(t('pushTestFail')); updateNotifUI(); return; }
+    const when=new Date(Date.now()+30000);
+    return fetch('/api/push-schedule',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({endTime:when.toISOString(),title:'WashTime',body:'🔔 Test',...devIds()})})
+      .then(r=>{ showToast(t(r.ok?'pushTestSent':'pushTestFail')); if(!r.ok) console.warn('[push] test', r.status); });
+  }).catch(e=>{ console.warn('[push] test:', e); showToast(t('pushTestFail')); });
 }
 
 // По нажатию: спрашиваем разрешение и подписываемся
@@ -3886,10 +3949,7 @@ async function requestPush(){
   if(!pushPossible()) return;
   // requestPermission должен быть первым await — иначе iOS теряет жест
   const perm = await Notification.requestPermission();
-  if(perm === 'granted' && await loadVapid()){
-    if(!swReg) await regSW();
-    await subscribePush();
-  }
+  if(perm === 'granted') await initPush();
   updateNotifUI();
 }
 
@@ -3917,9 +3977,13 @@ function rememberMsg(key, id){
 }
 
 function cancelScheduled(key){
+  _schedGen[key]=(_schedGen[key]||0)+1;
   const m=getM(key);
   const ids=Array.isArray(m.qmsgs)?m.qmsgs.slice():[];
   m.qmsgs=[]; saveS();
+  cancelIds(ids);
+}
+function cancelIds(ids){
   if(!ids.length) return;
   fetch('/api/push-cancel',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({ids,...devIds()})})
@@ -3945,15 +4009,7 @@ function scheduleServer(key, remote){
   // Такой строки в коде давно нет, поэтому условие было всегда истинным:
   // push планировался даже без ключа и без подписки, а /api/push-send
   // молча отвечал 404 «No subscription found».
-  if((mode === 'push' || mode === 'both') && VAPID_PUBLIC_KEY && pushSubscription){
-    const delayMs = end.getTime() - Date.now();
-    if(delayMs > 0 && delayMs < 6*60*60*1000){ // не более 6 часов
-      fetch('/api/push-schedule',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({endTime:end.toISOString(),title:'WashTime',body:msg,...devIds()})})
-        .then(r=>r.json()).then(d=>rememberMsg(key,d&&d.messageId))
-        .catch(e=>console.warn('Push schedule:',e));
-    }
-  }
+  if(mode === 'push' || mode === 'both') schedulePushAt(key, end, msg, 6*60*60*1000);   // не более 6 часов
 }
 /* Напоминание «бельё в машине»: отдельный отложенный push через N после финиша.
    Ставится в очередь на сервере тем же способом, что и уведомление об окончании. */
@@ -3973,16 +4029,7 @@ function scheduleReminder(key, remote){
       body:JSON.stringify({endTime:when.toISOString(),message:msg,...devIds()})})
       .then(r=>r.json()).then(d=>rememberMsg(key,d&&d.messageId)).catch(e=>console.warn(e));
   }
-  if((mode==='push'||mode==='both') && VAPID_PUBLIC_KEY && pushSubscription){
-    const delayMs=when.getTime()-Date.now();
-    if(delayMs>0 && delayMs<12*60*60*1000){
-      fetch('/api/push-schedule',{method:'POST',
-        headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({endTime:when.toISOString(),title:'WashTime',body:msg,...devIds()})})
-        .then(r=>r.json()).then(d=>rememberMsg(key,d&&d.messageId))
-        .catch(e=>console.warn('Reminder schedule:',e));
-    }
-  }
+  if(mode==='push'||mode==='both') schedulePushAt(key, when, msg, 12*60*60*1000);
   console.log('Напоминание запланировано на', when.toLocaleTimeString());
 }
 
