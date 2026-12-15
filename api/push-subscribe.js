@@ -27,7 +27,8 @@ export default async function handler(req, res) {
     const fbRes = await fetch(
       `${dbUrl}/pushSubscriptions/${deviceId}.json?auth=${apiKey}`,
       {
-        method: 'PUT',
+        // PATCH, а не PUT: PUT при каждом открытии приложения стирал журнал push (log)
+        method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           subscription,

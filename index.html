@@ -987,6 +987,14 @@ function setLang(lang) {
         </div>
         <div id="pushStatus" style="width:100%;font-size:12px;color:var(--text3);margin-top:4px"></div>
         <button id="pushTestBtn" class="mel-btn" onclick="testPush()" style="display:none;margin-top:6px" data-i18n="pushTestBtn">🔔 Проверить: push через 30 секунд</button>
+        <!-- ВРЕМЕННО: журнал push с сервера, для диагностики доставки -->
+        <div id="pushLogBox" style="display:none;width:100%;margin-top:10px;font-size:12px;color:var(--text3)">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+            <span data-i18n="pushLogTitle">Журнал push (временно)</span>
+            <span id="pushLogRefresh" onclick="loadPushLog()" style="color:var(--accent-wash);text-decoration:underline;cursor:pointer" data-i18n="pushLogRefresh">обновить</span>
+          </div>
+          <div id="pushLogList"></div>
+        </div>
       </div>
     </div>
     <div class="section-title" style="margin-top:28px" data-i18n="signalTitle">🔔 Сигнал</div>
@@ -1603,7 +1611,7 @@ function getM(key){
 ═══════════════════════════ */
 /* Метка сборки. Установленная PWA любит держать старую страницу в кэше,
    и по внешнему виду не понять, какая версия запущена. */
-const APP_BUILD='v4.7 · 15.12 10:55';
+const APP_BUILD='v4.8 · 15.12 14:40';
 (function(){
   const el=document.getElementById('appBuild');
   if(el) el.textContent=APP_BUILD;
@@ -2711,7 +2719,7 @@ document.getElementById('backupFile').onchange=function(){
 document.querySelectorAll('.prog-open').forEach(b=>{
   b.onclick=()=>openProgEditor(b.dataset.progKey);
 });
-document.getElementById('navSettings').onclick=()=>{showPage('settings');fillSettings();};
+document.getElementById('navSettings').onclick=()=>{showPage('settings');fillSettings();loadPushLog();};
 
 /* ═══════════════════════════
    SETTINGS
@@ -3830,7 +3838,10 @@ function updateNotifUI(){
   });
   const st = document.getElementById('pushStatus');
   const tb = document.getElementById('pushTestBtn');
-  if(tb) tb.style.display = (mode !== 'tg' && pushPossible() && Notification.permission === 'granted') ? '' : 'none';
+  const pushOn = mode !== 'tg' && pushPossible() && Notification.permission === 'granted';
+  if(tb) tb.style.display = pushOn ? '' : 'none';
+  const lb = document.getElementById('pushLogBox');
+  if(lb) lb.style.display = pushOn ? '' : 'none';
   if(!st) return;
   if(mode === 'tg'){
     st.textContent = ''; return;
@@ -3932,6 +3943,32 @@ function schedulePushAt(key, when, msg, maxMs){
       });
   }).catch(e=>console.warn('[push] schedule:', e));
 }
+/* ВРЕМЕННО: журнал push с сервера. Показывает, что сервер запланировал,
+   что реально отправил и что отменил. Если «отправлен 15:40», а на телефоне
+   уведомление появилось только при открытии — задерживает телефон, не сервер. */
+function loadPushLog(){
+  const list=document.getElementById('pushLogList');
+  if(!list) return;
+  list.textContent='…';
+  fetch('/api/push-log',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(devIds())})
+    .then(r=>r.json()).then(d=>{
+      const log=(d&&d.log)||[];
+      if(!log.length){ list.textContent=t('pushLogEmpty'); return; }
+      const hm=ts=>{ const x=new Date(ts), now=new Date();
+        const s=String(x.getHours()).padStart(2,'0')+':'+String(x.getMinutes()).padStart(2,'0');
+        return x.toDateString()===now.toDateString() ? s : String(x.getDate()).padStart(2,'0')+'.'+String(x.getMonth()+1).padStart(2,'0')+' '+s; };
+      list.innerHTML=log.map(e=>{
+        let ic='•', txt='';
+        if(e.type==='scheduled'){ ic='📅'; txt=t('pushEvScheduled')+' '+hm(new Date(e.endTime).getTime()); }
+        else if(e.type==='sent'){ ic='✅'; txt=t('pushEvSent'); }
+        else if(e.type==='sendError'){ ic='❌'; txt=t('pushEvSendError')+' ('+(e.status||'')+' '+(e.error||'')+')'; }
+        else if(e.type==='scheduleError'){ ic='❌'; txt=t('pushEvScheduleError')+' ('+(e.error||'')+')'; }
+        else if(e.type==='cancelled'){ ic='🚫'; txt=t('pushEvCancelled')+': '+(e.count||0); }
+        const body=e.body?' — '+e.body:'';
+        return `<div style="padding:2px 0;border-top:1px solid var(--border,rgba(128,128,128,.15))"><b>${esc(hm(e.ts))}</b> ${ic} ${esc(txt+body)}</div>`;
+      }).join('');
+    }).catch(e=>{ list.textContent='⚠️ '+e.message; });
+}
 // Тест из настроек: push через 30 с — можно заблокировать экран и проверить
 function testPush(){
   ensurePush().then(ok=>{
@@ -3939,7 +3976,8 @@ function testPush(){
     const when=new Date(Date.now()+30000);
     return fetch('/api/push-schedule',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({endTime:when.toISOString(),title:'WashTime',body:'🔔 Test',...devIds()})})
-      .then(r=>{ showToast(t(r.ok?'pushTestSent':'pushTestFail')); if(!r.ok) console.warn('[push] test', r.status); });
+      .then(r=>{ showToast(t(r.ok?'pushTestSent':'pushTestFail')); if(!r.ok) console.warn('[push] test', r.status);
+        loadPushLog(); setTimeout(loadPushLog, 35000); });
   }).catch(e=>{ console.warn('[push] test:', e); showToast(t('pushTestFail')); });
 }
 

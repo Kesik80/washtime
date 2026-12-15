@@ -7,6 +7,7 @@
 
 import { Client } from '@upstash/qstash';
 import { verifyDevice } from './_verify.js';
+import { logPush } from './_pushlog.js';
 
 const qstash = new Client({ token: process.env.QSTASH_TOKEN });
 
@@ -37,5 +38,7 @@ export default async function handler(req, res) {
     }
   }));
 
-  res.json({ success: true, cancelled: results.filter(Boolean).length });
+  const cancelled = results.filter(Boolean).length;
+  await logPush(deviceId, { type: 'cancelled', count: cancelled, ids: ids.slice(0, 5) });
+  res.json({ success: true, cancelled });
 }

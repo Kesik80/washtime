@@ -3,6 +3,7 @@
 
 import { Client } from '@upstash/qstash';
 import { verifyDevice, delaySeconds, clampText } from './_verify.js';
+import { logPush } from './_pushlog.js';
 
 const qstash = new Client({ token: process.env.QSTASH_TOKEN });
 
@@ -39,9 +40,11 @@ export default async function handler(req, res) {
       }
     });
 
+    await logPush(deviceId, { type: 'scheduled', endTime, body: clampText(body, 60), id: result.messageId });
     res.json({ success: true, messageId: result.messageId });
   } catch (e) {
     console.error('push-schedule error:', e);
+    await logPush(deviceId, { type: 'scheduleError', body: clampText(body, 60), error: String(e.message).slice(0, 120) });
     res.status(500).json({ error: e.message });
   }
 }

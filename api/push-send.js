@@ -3,6 +3,7 @@
 
 import webpush from 'web-push';
 import { isValidId } from './_verify.js';
+import { logPush } from './_pushlog.js';
 
 const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY;
 const VAPID_PUBLIC_KEY  = process.env.VAPID_PUBLIC_KEY;
@@ -30,6 +31,7 @@ export default async function handler(req, res) {
     const data = await fbRes.json();
 
     if (!data || !data.subscription) {
+      await logPush(deviceId, { type: 'sendError', body: String(body||'').slice(0, 60), status: 404, error: 'no subscription' });
       return res.status(404).json({ error: 'No subscription found for device' });
     }
 
@@ -57,6 +59,7 @@ export default async function handler(req, res) {
       }
     );
 
+    await logPush(deviceId, { type: 'sent', body: String(body||'').slice(0, 60) });
     res.json({ success: true });
   } catch (e) {
     // 404/410 = подписка отозвана браузером. Чистим, иначе накапливается мусор
@@ -67,10 +70,12 @@ export default async function handler(req, res) {
           method: 'DELETE'
         });
       } catch (_) { /* удаление не критично */ }
+      await logPush(deviceId, { type: 'sendError', body: String(body||'').slice(0, 60), status: e.statusCode, error: 'subscription expired' });
       return res.status(410).json({ error: 'Subscription expired, removed' });
     }
 
     console.error('push-send error:', e);
+    await logPush(deviceId, { type: 'sendError', body: String(body||'').slice(0, 60), status: e.statusCode || 500, error: String(e.message).slice(0, 120) });
     res.status(500).json({ error: e.message });
   }
 }
