@@ -1611,7 +1611,7 @@ function getM(key){
 ═══════════════════════════ */
 /* Метка сборки. Установленная PWA любит держать старую страницу в кэше,
    и по внешнему виду не понять, какая версия запущена. */
-const APP_BUILD='v4.8 · 15.12 14:40';
+const APP_BUILD='v4.9 · 16.12 11:20';
 (function(){
   const el=document.getElementById('appBuild');
   if(el) el.textContent=APP_BUILD;
@@ -2452,18 +2452,25 @@ function addRipple(btn,e){
 function fireFinal(key, withSignal){
   const m=getM(key);
   if(m.hasFinished)return;
+  /* Финиш «с опозданием»: цикл закончился, пока приложение было закрыто или спало,
+     и мы узнали об этом только при открытии. Push с сервера к этому моменту
+     уже пришёл — второе уведомление в шторке и мелодия при открытии лишние. */
+  const endMs = getEndDate(key).getTime();          // считать до isRunning=false
+  const late = Date.now() - endMs > 90*1000;
   m.hasFinished=true; m.isRunning=false; m.startManual=false; saveS();
   fbPushMachine(key); // сохранить финиш в Firebase
   const msg=t(key==='wash'?'washMsg':key==='dry'?'dryMsg':'dishMsg');
   // Сигнал только если включён
-  if(withSignal !== false){
+  if(withSignal !== false && !late){
     playMelody();
     if('vibrate'in navigator)navigator.vibrate([600,200,600,200,600]);
   }
-  // Локальное уведомление через SW (только если браузер открыт)
+  // Локальное уведомление — только если приложение свёрнуто и финиш вовремя.
+  // Когда приложение на экране, хватает экрана «Готово» и мелодии.
+  // Тег тот же, что у push с сервера: если придут оба, в шторке останется одно.
   const _mode = getNotifMode();
-  if(_mode === 'push' || _mode === 'both'){
-    showPush('✅ WashTime', msg, `lai-${key}`);
+  if((_mode === 'push' || _mode === 'both') && !late && document.hidden){
+    showPush('✅ WashTime', msg, 'washtime-finish');
   }
   // Telegram сюда не отправляем: его уже запланировал сервер через QStash.
   // Раньше при открытом приложении приходило по два-три одинаковых сообщения.

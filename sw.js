@@ -8,7 +8,7 @@
    удаляется в activate, иначе пользователь останется на прошлой версии.
 */
 
-const CACHE = 'washtime-v8';
+const CACHE = 'washtime-v9';
 
 // Файлы, без которых приложение не откроется
 const CORE = [
